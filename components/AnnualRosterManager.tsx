@@ -3,6 +3,7 @@
 import { useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
+import { annualImportWindow, planAnnualRoster, taipeiDate } from '@/lib/annual-roster-safety'
 
 type ParkingLot = {
   id: string
@@ -581,7 +582,7 @@ export default function AnnualRosterManager({
       }
 
       setMessage(
-        `年度原始名單已保存，共 ${rows.length} 筆。下一步可按「套用到目前月租總表」。`
+        `年度原始名單已保存，共 ${rows.length} 筆。下一步可按「比對新租期（不寫入）」。`
       )
 
       router.refresh()
@@ -590,289 +591,62 @@ export default function AnnualRosterManager({
     }
   }
 
+  // Preview is intentionally read-only until transactional activation is ready.
+  // This keeps the existing live payment cycle and any mid-term additions intact.
   async function applyRoster() {
-    if (!selectedRoster) {
-      alert('請選擇年度抽籤總表')
-      return
-    }
-
-    if (
-      !window.confirm(
-        `確定將 ${selectedRoster.roster_year} 年度抽籤名單套用到目前月租總表？\n\n系統會自動判斷：\n・原本就在名單 → 更新／延續\n・新年度才出現 → 新加入\n・目前月租有、年度名單沒有 → 退租\n\n原本年度抽籤資料不會刪除。`
-      )
-    ) {
-      return
-    }
-
+    if (!selectedRoster) return setMessage('請先選擇年度抽籤總表')
     setBusy(true)
-    setMessage('正在比較年度名單…')
-
+    setMessage('正在比對正式租期及年度名單…')
     try {
       const supabase = createClient()
-
-      const {
-        data: { user },
-      } =
-        await supabase.auth.getUser()
-
-      if (!user) {
-        setMessage('登入狀態失效')
-        return
-      }
-
-      const {
-        data: members,
-        error: memberError,
-      } = await supabase
-        .from('monthly_lottery_members')
-        .select('*')
-        .eq(
-          'roster_id',
-          selectedRoster.id
-        )
-
-      if (memberError) {
-        setMessage(
-          `年度名單讀取失敗：${memberError.message}`
-        )
-        return
-      }
-
-      if (!members?.length) {
-        setMessage(
-          '這份年度抽籤總表目前沒有名單。'
-        )
-        return
-      }
-
-      const {
-        data: currentRentals,
-        error: rentalError,
-      } = await supabase
-        .from('monthly_rentals')
-        .select('*')
-        .eq(
-          'parking_lot_id',
-          selectedRoster.parking_lot_id
-        )
-        .neq(
-          'rental_status',
-          'cancelled'
-        )
-
-      if (rentalError) {
-        setMessage(
-          `目前月租資料讀取失敗：${rentalError.message}`
-        )
-        return
-      }
-
-      const currentMap =
-        new Map<string, any>()
-
-      for (
-        const rental of currentRentals || []
-      ) {
-        currentMap.set(
-          normalizePlate(
-            rental.vehicle_plate
-          ),
-          rental
-        )
-      }
-
-      const newPlateSet =
-        new Set<string>()
-
-      let continued = 0
-      let joined = 0
-      let cancelled = 0
-      let failed = 0
-
-      /*
-       * 年度新名單：
-       * 有舊資料 → 延續/更新
-       * 沒舊資料 → 新增
-       */
-      for (const member of members) {
-        const plateKey =
-          normalizePlate(
-            member.vehicle_plate
-          )
-
-        newPlateSet.add(plateKey)
-
-        const existing =
-          currentMap.get(plateKey)
-
-        const payload = {
-          customer_code:
-            member.customer_code,
-
-          customer_name:
-            member.customer_name,
-
-          phone:
-            member.phone,
-
-          vehicle_plate:
-            member.vehicle_plate,
-
-          vehicle_type:
-            member.vehicle_type,
-
-          rental_type:
-            member.rental_type,
-
-          start_date:
-            member.start_date,
-
-          end_date:
-            member.end_date,
-
-          monthly_fee:
-            member.monthly_fee,
-
-          rental_status:
-            'active',
-
-          updated_at:
-            new Date().toISOString(),
-        }
-
-        if (existing) {
-          const { error } =
-            await supabase
-              .from('monthly_rentals')
-              .update(payload)
-              .eq(
-                'id',
-                existing.id
-              )
-
-          if (error) {
-            failed++
-          } else {
-            continued++
-          }
-        } else {
-          const { error } =
-            await supabase
-              .from('monthly_rentals')
-              .insert({
-                ...payload,
-
-                parking_lot_id:
-                  selectedRoster.parking_lot_id,
-
-                payment_status:
-                  'unpaid',
-
-                payment_date:
-                  null,
-
-                invoice_number:
-                  null,
-
-                notes:
-                  `${selectedRoster.roster_year} 年度抽籤新加入`,
-
-                created_by:
-                  user.id,
-              })
-
-          if (error) {
-            failed++
-          } else {
-            joined++
-          }
+      const rosterYear = selectedRoster.roster_year < 1911
+        ? selectedRoster.roster_year + 1911 : selectedRoster.roster_year
+      const { data: terms, error: termError } = await supabase
+        .from('parking_lot_rental_terms')
+        .select('id,start_date,end_date')
+        .eq('parking_lot_id', selectedRoster.parking_lot_id)
+        .gte('start_date', rosterYear + '-01-01')
+        .lte('start_date', rosterYear + '-12-31')
+      if (termError) throw termError
+      if (terms?.length !== 1) throw new Error('找不到唯一對應的新年度正式租期，請先確認租期設定。')
+      const term = terms[0]
+      const windowState = annualImportWindow(term, taipeiDate())
+      if (windowState === 'invalid' || windowState === 'expired') throw new Error('此租期已到期或日期不正確，不可套用。')
+      if (windowState === 'too_early') throw new Error('最早可於新租期開始前 60 天預備年度名單。')
+      // Supabase select responses may be limited to 1000 rows, so explicitly page.
+      const members: ImportMember[] = []
+      const currentRentals: any[] = []
+      if (preview.length > 0) {
+        members.push(...preview)
+      } else {
+        for (let offset = 0; ; offset += 500) {
+          const { data, error } = await supabase.from('monthly_lottery_members').select('*')
+            .eq('roster_id', selectedRoster.id).order('id').range(offset, offset + 499)
+          if (error) throw error
+          members.push(...(data || []))
+          if (!data || data.length < 500) break
         }
       }
-
-      /*
-       * 目前有，但新年度名單沒有：
-       * 自動退租
-       */
-      for (
-        const rental of currentRentals || []
-      ) {
-        const plateKey =
-          normalizePlate(
-            rental.vehicle_plate
-          )
-
-        if (
-          !newPlateSet.has(
-            plateKey
-          )
-        ) {
-          const { error } =
-            await supabase
-              .from('monthly_rentals')
-              .update({
-                rental_status:
-                  'cancelled',
-
-                updated_at:
-                  new Date().toISOString(),
-              })
-              .eq(
-                'id',
-                rental.id
-              )
-
-          if (error) {
-            failed++
-          } else {
-            cancelled++
-          }
-        }
+      for (let offset = 0; ; offset += 500) {
+        const { data, error } = await supabase.from('monthly_rentals')
+          .select('id,vehicle_plate,customer_name,system_term_id,system_cycle_end_date')
+          .eq('parking_lot_id', selectedRoster.parking_lot_id)
+          .neq('rental_status', 'cancelled').order('id').range(offset, offset + 499)
+        if (error) throw error
+        currentRentals.push(...(data || []))
+        if (!data || data.length < 500) break
       }
-
-      /*
-       * 同一停車場舊年度改為歷史
-       */
-      await supabase
-        .from('monthly_lottery_rosters')
-        .update({
-          status: 'history',
-          updated_at:
-            new Date().toISOString(),
-        })
-        .eq(
-          'parking_lot_id',
-          selectedRoster.parking_lot_id
-        )
-        .neq(
-          'id',
-          selectedRoster.id
-        )
-
-      /*
-       * 本年度改為使用中
-       */
-      await supabase
-        .from('monthly_lottery_rosters')
-        .update({
-          status: 'active',
-          updated_at:
-            new Date().toISOString(),
-        })
-        .eq(
-          'id',
-          selectedRoster.id
-        )
-
-      setMessage(
-        `年度總表套用完成：延續 ${continued} 筆、新加入 ${joined} 筆、退租 ${cancelled} 筆、失敗 ${failed} 筆。`
-      )
-
-      if (failed === 0) {
-        setTimeout(() => {
-          window.location.href =
-            '/dashboard/monthly-rentals'
-        }, 1200)
-      }
+      const result = planAnnualRoster(members, currentRentals, term)
+      setMessage([
+        '僅比對預覽：未變更任何月租、租期、繳費或合約資料。',
+        '正式新租期：' + term.start_date + ' ～ ' + term.end_date,
+        windowState === 'staged' ? '尚未生效，現行月租不變。' : '新租期已生效；本測試版暫不執行正式切換。',
+        '展期：' + result.renewals.length + ' 筆；新名單：' + result.newMembers.length + ' 筆；已在新租期：' + result.alreadyCurrent.length + ' 筆。',
+        '保留現有／中途加入：' + result.retained.length + ' 筆；舊正式租期已到期（待核對）：' + result.expired.length + ' 筆。',
+        ...result.errors.map((error) => '需確認：' + error),
+      ].join('\n'))
+    } catch (error: any) {
+      setMessage('比對失敗：' + (error?.message || '未知錯誤'))
     } finally {
       setBusy(false)
     }
@@ -946,6 +720,11 @@ export default function AnnualRosterManager({
         </button>
       </div>
 
+      <div className="card" style={{ marginTop: 20 }}>
+        <strong>年度租期切換測試</strong>
+        <p>先用虛構資料確認 60 天預備、展期及中途新增戶保護，不會改動正式資料。</p>
+        <a href="/dashboard/monthly-rentals/annual-rosters/preview">開啟測試畫面</a>
+      </div>
       <div
         className="card"
         style={{
@@ -967,9 +746,9 @@ export default function AnnualRosterManager({
               setSelectedRosterId(
                 e.target.value
               )
-
               setPreview([])
               setFileName('')
+              setMessage('')
             }}
           >
             <option value="">
@@ -1073,7 +852,7 @@ export default function AnnualRosterManager({
                   cursor: 'pointer',
                 }}
               >
-                套用到目前月租總表
+                比對新租期（不寫入）
               </button>
             </div>
 
@@ -1092,6 +871,7 @@ export default function AnnualRosterManager({
               padding: 12,
               borderRadius: 8,
               background: '#f8fafc',
+              whiteSpace: 'pre-line',
             }}
           >
             {message}

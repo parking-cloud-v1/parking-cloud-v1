@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
+import { taipeiDate } from '@/lib/annual-roster-safety'
 
 type Term = {
   id: string
@@ -32,7 +33,7 @@ export default function RentalTermManager({
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
 
-  const todayText = new Date().toISOString().slice(0, 10)
+  const todayText = taipeiDate()
   const activeTerm = useMemo(
     () =>
       terms.find(
@@ -132,6 +133,12 @@ export default function RentalTermManager({
     const { data: { user } } = await supabase.auth.getUser()
 
     try {
+      const term = terms.find((item) => item.id === id)
+      if (!term) throw new Error('找不到要啟用的租期')
+      if (!(term.start_date <= todayText && term.end_date >= todayText)) {
+        throw new Error('只有今天實際落在日期範圍內的租期才能設為目前使用。')
+      }
+
       const { error: closeError } = await supabase
         .from('parking_lot_rental_terms')
         .update({ is_active: false, updated_by: user?.id || null })
@@ -139,11 +146,6 @@ export default function RentalTermManager({
         .eq('is_active', true)
       if (closeError) throw closeError
 
-      const term = terms.find((item) => item.id === id)
-      if (!term) throw new Error('找不到要啟用的租期')
-      if (!(term.start_date <= todayText && term.end_date >= todayText)) {
-        throw new Error('只有今天實際落在日期範圍內的租期才能設為目前使用。')
-      }
 
       const { error } = await supabase
         .from('parking_lot_rental_terms')
@@ -256,3 +258,4 @@ export default function RentalTermManager({
     </div>
   )
 }
+
